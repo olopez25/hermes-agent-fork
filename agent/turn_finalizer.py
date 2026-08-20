@@ -24,9 +24,15 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.message_content import flatten_message_text
+from agent.native_compaction import (
+    is_direct_openai_route,
+    is_native_compaction_model,
+    resolve_compact_threshold,
+)
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
 
@@ -691,6 +697,24 @@ def finalize_turn(
         final_response = _sanitize_surrogates(final_response)
 
     # Build result with interrupt info if applicable
+    _local_threshold_tokens = (
+        getattr(agent.context_compressor, "threshold_tokens", 0) or 0
+    )
+    _effective_threshold_tokens = _local_threshold_tokens
+    if (
+        bool(getattr(agent, "codex_responses_native_compaction", False))
+        and bool(getattr(agent, "compression_enabled", True))
+        and is_native_compaction_model(getattr(agent, "model", None))
+        and is_direct_openai_route(
+            getattr(agent, "base_url", None),
+            is_codex_backend=getattr(agent, "provider", None) == "openai-codex",
+        )
+    ):
+        _effective_threshold_tokens = resolve_compact_threshold(
+            getattr(agent, "codex_responses_compact_threshold", 200_000),
+            _local_threshold_tokens,
+        )
+
     result = {
         "final_response": final_response,
         "last_reasoning": last_reasoning,
@@ -716,6 +740,9 @@ def finalize_turn(
         "completion_tokens": agent.session_completion_tokens,
         "total_tokens": agent.session_total_tokens,
         "last_prompt_tokens": getattr(agent.context_compressor, "last_prompt_tokens", 0) or 0,
+        "context_length": getattr(agent.context_compressor, "context_length", 0) or 0,
+        "threshold_tokens": _effective_threshold_tokens,
+        "local_threshold_tokens": _local_threshold_tokens,
         "estimated_cost_usd": agent.session_estimated_cost_usd,
         "cost_status": agent.session_cost_status,
         "cost_source": agent.session_cost_source,
@@ -726,6 +753,21 @@ def finalize_turn(
         ).get("service_tier"),
         "session_id": agent.session_id,
     }
+    _primary_runtime = getattr(agent, "_primary_runtime", {}) or {}
+    if isinstance(_primary_runtime, dict):
+        result["primary_model"] = _primary_runtime.get("model")
+        result["primary_provider"] = _primary_runtime.get("provider")
+    else:
+        result["primary_model"] = None
+        result["primary_provider"] = None
+    result["fallback_active"] = bool(getattr(agent, "_fallback_activated", False))
+    _rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
+    try:
+        result["rate_limited"] = bool(
+            result["fallback_active"] and float(_rate_limited_until) > time.monotonic()
+        )
+    except (TypeError, ValueError):
+        result["rate_limited"] = False
     if agent._tool_guardrail_halt_decision is not None:
         result["guardrail"] = agent._tool_guardrail_halt_decision.to_metadata()
     # Persistence failures already set failed=True + an explanation in

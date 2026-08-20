@@ -317,3 +317,94 @@ def test_default_build_footer_line_ignores_turn_seconds(monkeypatch):
     with_timing = build_footer_line(**common, turn_seconds=125.0)
     assert baseline == "gpt-5.4 · 5% · /var/data"
     assert with_timing == baseline
+
+
+# ---------------------------------------------------------------------------
+# session_card — rich opt-in gateway metadata
+# ---------------------------------------------------------------------------
+
+
+def test_session_card_renders_context_usage_model_and_latency():
+    out = format_runtime_footer(
+        model="openai/gpt-5.6-sol",
+        provider="openai-codex",
+        context_tokens=45_000,
+        context_length=100_000,
+        threshold_tokens=50_000,
+        estimated_cost_usd=12.34,
+        turn_seconds=65.0,
+        cwd="",
+        fields=("session_card",),
+    )
+
+    assert out == "\n".join(
+        [
+            "—",
+            "📊 Session",
+            "Context: 🟠 45% (45,000/100,000 tokens) / compact @ 50%",
+            "Usage: subscription / no per-token bill",
+            "Model: gpt-5.6-sol (openai-codex)",
+            "Latency: 1m05s",
+        ]
+    )
+
+
+def test_session_card_reports_rate_limited_primary_model():
+    out = format_runtime_footer(
+        model="openrouter/z-ai/glm-5.2",
+        provider="openrouter",
+        context_tokens=10,
+        context_length=100,
+        primary_model="openai/gpt-5.6-sol",
+        primary_provider="openai-codex",
+        fallback_active=True,
+        rate_limited=True,
+        cwd="",
+        fields=("session_card",),
+    )
+
+    assert "Model: glm-5.2 (openrouter)" in out
+    assert "Fallback: primary gpt-5.6-sol (openai-codex) hit rate limit" in out
+
+
+def test_session_card_omits_fallback_without_primary_identity():
+    out = format_runtime_footer(
+        model="openrouter/z-ai/glm-5.2",
+        provider="openrouter",
+        context_tokens=10,
+        context_length=100,
+        fallback_active=True,
+        cwd="",
+        fields=("session_card",),
+    )
+
+    assert "Fallback:" not in out
+
+
+def test_build_footer_line_threads_session_card_metadata():
+    out = build_footer_line(
+        user_config={
+            "display": {
+                "runtime_footer": {
+                    "enabled": True,
+                    "fields": ["session_card"],
+                }
+            }
+        },
+        platform_key="telegram",
+        model="openai/gpt-5.6-sol",
+        provider="openai-codex",
+        context_tokens=25_000,
+        context_length=100_000,
+        threshold_tokens=80_000,
+        estimated_cost_usd=0,
+        primary_model="openai/gpt-5.6-sol",
+        primary_provider="openai-codex",
+        fallback_active=False,
+        rate_limited=False,
+        cwd="",
+        turn_seconds=22.0,
+    )
+
+    assert "Context: 🟢 25%" in out
+    assert "Latency: 22s" in out

@@ -880,11 +880,11 @@ DEFAULT_CONFIG = {
             # WeCom native streaming (msgtype "stream" via aibot_respond_msg).
             "wecom": {"streaming": True},
         },
-        # Gateway runtime footer on the FINAL message, e.g. `model · 68% · ~/projects/hermes`.
+        # Rich gateway session card on the FINAL message.
         # Per-platform: display.platforms.<platform>.runtime_footer.
         "runtime_footer": {
-            "enabled": False,
-            "fields": ["model", "context_pct", "cwd"],  # order shown; drop any to hide
+            "enabled": True,
+            "fields": ["session_card"],
         },
         # CLI/TUI status bar fields. Non-empty = only listed fields show (built-in order kept,
         # config controls visibility not ordering); empty = default set. Available: model,

@@ -1455,16 +1455,23 @@ class GatewayTurnMixin:
         return f"💭 **Reasoning:**\n```\n{display_reasoning}\n```\n\n{response}"
 
     def _hmwa_runtime_footer_line(self, agent_result, source, _turn_seconds):
-        """Runtime-metadata footer for the FINAL message of the turn; off by default
-        (display.runtime_footer.enabled=false)."""
+        """Runtime-metadata footer for the FINAL message of the turn."""
         from gateway.run import _load_gateway_config, _platform_config_key, _terminal_scope_cwd
         try:
             from gateway.runtime_footer import build_footer_line as _bfl
             return _bfl(
                 user_config=_load_gateway_config(),
                 platform_key=_platform_config_key(source.platform), model=agent_result.get("model"),
+                provider=agent_result.get("provider"),
+                reasoning_effort=agent_result.get("reasoning_effort"),
                 context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
                 context_length=agent_result.get("context_length") or None,
+                threshold_tokens=agent_result.get("threshold_tokens") or None,
+                estimated_cost_usd=agent_result.get("estimated_cost_usd"),
+                primary_model=agent_result.get("primary_model"),
+                primary_provider=agent_result.get("primary_provider"),
+                fallback_active=bool(agent_result.get("fallback_active")),
+                rate_limited=bool(agent_result.get("rate_limited")),
                 cwd=_terminal_scope_cwd(""), turn_seconds=_turn_seconds,
             )
         except Exception as _footer_err:

@@ -1,4 +1,4 @@
-"""Unit tests for gateway.runtime_footer — the opt-in runtime-metadata footer
+"""Unit tests for gateway.runtime_footer — the default runtime-metadata footer
 appended to final gateway replies."""
 
 from __future__ import annotations
@@ -79,6 +79,13 @@ def test_format_footer_skips_missing_context_length():
 # ---------------------------------------------------------------------------
 
 
+def test_resolve_defaults_to_enabled_session_card():
+    assert resolve_footer_config({}, "telegram") == {
+        "enabled": True,
+        "fields": ["session_card"],
+    }
+
+
 def test_resolve_platform_override_wins():
     user = {
         "display": {
@@ -105,7 +112,7 @@ def test_resolve_platform_can_add_fields_only():
     }
     tg = resolve_footer_config(user, "telegram")
     assert tg["enabled"] is True
-    assert tg["fields"] == ["model", "context_pct", "cwd"]
+    assert tg["fields"] == ["session_card"]
     dc = resolve_footer_config(user, "discord")
     assert dc["enabled"] is True
     assert dc["fields"] == ["context_pct"]
@@ -266,10 +273,10 @@ def test_latency_not_in_default_fields():
 
 
 def test_resolve_footer_config_default_fields_exclude_latency():
-    assert resolve_footer_config({}, "telegram")["fields"] == _LEGACY_DEFAULT_FIELDS
+    assert resolve_footer_config({}, "telegram")["fields"] == ["session_card"]
     assert resolve_footer_config(
         {"display": {"runtime_footer": {"enabled": True}}}, "discord"
-    )["fields"] == _LEGACY_DEFAULT_FIELDS
+    )["fields"] == ["session_card"]
 
 
 @pytest.mark.parametrize(
@@ -302,18 +309,114 @@ def test_default_footer_renders_byte_identically(
     assert out == expected
 
 
-def test_default_build_footer_line_ignores_turn_seconds(monkeypatch):
-    """build_footer_line with default fields is unaffected by turn_seconds."""
+def test_default_build_footer_line_renders_session_card_with_timing(monkeypatch):
+    """The config default is the rich session card, including measured latency."""
     monkeypatch.delenv("TERMINAL_CWD", raising=False)
-    common = dict(
+    out = build_footer_line(
         user_config={"display": {"runtime_footer": {"enabled": True}}},
         platform_key="discord",
         model="openai/gpt-5.4",
         context_tokens=50_247,
         context_length=1_000_000,
         cwd="/var/data",
+        turn_seconds=125.0,
     )
-    baseline = build_footer_line(**common)
-    with_timing = build_footer_line(**common, turn_seconds=125.0)
-    assert baseline == "gpt-5.4 · 5% · /var/data"
-    assert with_timing == baseline
+    assert "📊 Session" in out
+    assert "Context: 🟢 5% (50,247/1,000,000 tokens)" in out
+    assert "Model: gpt-5.4" in out
+    assert "Latency: 2m05s" in out
+
+
+# ---------------------------------------------------------------------------
+# session_card — rich opt-in gateway metadata
+# ---------------------------------------------------------------------------
+
+
+def test_session_card_renders_context_usage_model_and_latency():
+    out = format_runtime_footer(
+        model="openai/gpt-5.6-sol",
+        provider="openai-codex",
+        context_tokens=45_000,
+        context_length=100_000,
+        threshold_tokens=50_000,
+        estimated_cost_usd=12.34,
+        reasoning_effort="high",
+        turn_seconds=65.0,
+        cwd="",
+        fields=("session_card",),
+    )
+
+    assert out == "\n".join(
+        [
+            "—",
+            "📊 Session",
+            "Context: 🟠 45% (45,000/100,000 tokens) / compact @ 50%",
+            "Usage: subscription / no per-token bill",
+            "Model: gpt-5.6-sol (openai-codex)",
+            "Effort: high",
+            "Latency: 1m05s",
+        ]
+    )
+
+
+def test_session_card_reports_rate_limited_primary_model():
+    out = format_runtime_footer(
+        model="openrouter/z-ai/glm-5.2",
+        provider="openrouter",
+        context_tokens=10,
+        context_length=100,
+        primary_model="openai/gpt-5.6-sol",
+        primary_provider="openai-codex",
+        fallback_active=True,
+        rate_limited=True,
+        cwd="",
+        fields=("session_card",),
+    )
+
+    assert "Model: glm-5.2 (openrouter)" in out
+    assert "Fallback: primary gpt-5.6-sol (openai-codex) hit rate limit" in out
+
+
+def test_session_card_omits_fallback_without_primary_identity():
+    out = format_runtime_footer(
+        model="openrouter/z-ai/glm-5.2",
+        provider="openrouter",
+        context_tokens=10,
+        context_length=100,
+        fallback_active=True,
+        cwd="",
+        fields=("session_card",),
+    )
+
+    assert "Fallback:" not in out
+
+
+def test_build_footer_line_threads_session_card_metadata():
+    out = build_footer_line(
+        user_config={
+            "display": {
+                "runtime_footer": {
+                    "enabled": True,
+                    "fields": ["session_card"],
+                }
+            }
+        },
+        platform_key="telegram",
+        model="openai/gpt-5.6-sol",
+        provider="openai-codex",
+        context_tokens=25_000,
+        context_length=100_000,
+        threshold_tokens=80_000,
+        estimated_cost_usd=0,
+        primary_model="openai/gpt-5.6-sol",
+        primary_provider="openai-codex",
+        fallback_active=False,
+        rate_limited=False,
+        reasoning_effort="xhigh",
+        cwd="",
+        turn_seconds=22.0,
+    )
+
+    assert "Context: 🟢 25%" in out
+    assert "Effort: xhigh" in out
+    assert "Latency: 22s" in out

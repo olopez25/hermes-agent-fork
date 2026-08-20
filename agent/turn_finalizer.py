@@ -8,12 +8,18 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_content import flatten_message_text
+from agent.native_compaction import (
+    is_direct_openai_route,
+    is_native_compaction_model,
+    resolve_compact_threshold,
+)
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
 
@@ -533,6 +539,34 @@ def finalize_turn(
     if isinstance(final_response, str):
         final_response = _sanitize_surrogates(final_response)
 
+    # Footer/session-card inputs: the compressor's own trigger, plus the higher effective
+    # threshold when the turn ran under Codex native compaction.
+    _local_threshold_tokens = (
+        getattr(agent.context_compressor, "threshold_tokens", 0) or 0
+    )
+    _effective_threshold_tokens = _local_threshold_tokens
+    if (
+        bool(getattr(agent, "codex_responses_native_compaction", False))
+        and bool(getattr(agent, "compression_enabled", True))
+        and is_native_compaction_model(getattr(agent, "model", None))
+        and is_direct_openai_route(
+            getattr(agent, "base_url", None),
+            is_codex_backend=getattr(agent, "provider", None) == "openai-codex",
+        )
+    ):
+        _effective_threshold_tokens = resolve_compact_threshold(
+            getattr(agent, "codex_responses_compact_threshold", 200_000),
+            _local_threshold_tokens,
+        )
+
+    _reasoning_config = getattr(agent, "reasoning_config", None)
+    _reasoning_effort = None
+    if isinstance(_reasoning_config, dict):
+        if _reasoning_config.get("enabled") is False:
+            _reasoning_effort = "off"
+        elif _reasoning_config.get("effort"):
+            _reasoning_effort = str(_reasoning_config["effort"])
+
     result = {
         "final_response": final_response,
         "last_reasoning": _last_turn_reasoning(messages),
@@ -548,9 +582,13 @@ def finalize_turn(
         "response_previewed": getattr(agent, "_response_was_previewed", False),
         "model": agent.model,
         "provider": agent.provider,
+        "reasoning_effort": _reasoning_effort,
         "base_url": agent.base_url,
         **{key: getattr(agent, f"session_{key}") for key in _SESSION_TOKEN_KEYS},
         "last_prompt_tokens": getattr(agent.context_compressor, "last_prompt_tokens", 0) or 0,
+        "context_length": getattr(agent.context_compressor, "context_length", 0) or 0,
+        "threshold_tokens": _effective_threshold_tokens,
+        "local_threshold_tokens": _local_threshold_tokens,
         **{key: getattr(agent, f"session_{key}") for key in _SESSION_COST_KEYS},
         # Requested service tier, for billing audits (`hermes -z --usage-file`).
         "service_tier": (
@@ -558,6 +596,21 @@ def finalize_turn(
         ).get("service_tier"),
         "session_id": agent.session_id,
     }
+    _primary_runtime = getattr(agent, "_primary_runtime", {}) or {}
+    if isinstance(_primary_runtime, dict):
+        result["primary_model"] = _primary_runtime.get("model")
+        result["primary_provider"] = _primary_runtime.get("provider")
+    else:
+        result["primary_model"] = None
+        result["primary_provider"] = None
+    result["fallback_active"] = bool(getattr(agent, "_fallback_activated", False))
+    _rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
+    try:
+        result["rate_limited"] = bool(
+            result["fallback_active"] and float(_rate_limited_until) > time.monotonic()
+        )
+    except (TypeError, ValueError):
+        result["rate_limited"] = False
     if agent._tool_guardrail_halt_decision is not None:
         result["guardrail"] = agent._tool_guardrail_halt_decision.to_metadata()
     # Persistence failures already set failed=True; also stamp `error` so the gateway

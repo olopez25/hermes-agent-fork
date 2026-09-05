@@ -8,9 +8,12 @@ than an await + refresh round-trip."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import os
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +21,107 @@ from typing import Any, Optional
 from tools.mcp_oauth_provider import HermesProviderMixin
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Cross-process refresh serialization
+# ---------------------------------------------------------------------------
+#
+# Providers that rotate refresh tokens treat a replayed refresh token as theft
+# and revoke the whole grant family, not just the one request. Hermes runs
+# several processes against a single token file (``gateway run``, ``serve``,
+# plus any CLI invocation), each holding its own ``OAuthClientProvider`` guarded
+# only by an in-process ``asyncio.Lock``. When the access token expires they all
+# notice at once and race: one wins and rotates, the losers POST the token the
+# winner just consumed, and the provider kills the grant. From then on every
+# attempt returns 400 until a human re-authorizes in a browser.
+#
+# Observed on Linear: two refresh failures 35 ms apart on 2026-08-05, and ten
+# hours of unbroken 400s on 2026-08-19 and again on 2026-08-22. Linear itself
+# now uses key auth here, but figma, comfy-cloud and composio remain on OAuth.
+#
+# The guard is a lock FILE created ``O_EXCL`` beside the token file — advisory,
+# cross-process, and free of any new dependency. Waiting is bounded; a lock
+# older than ``_REFRESH_LOCK_STALE_SECONDS`` is broken so a crashed holder
+# cannot wedge refresh permanently. Serializing alone is not enough, so the
+# holder also re-reads the token file after acquiring: see
+# ``_adopt_disk_tokens_if_newer``.
+_REFRESH_LOCK_TIMEOUT_SECONDS = 30.0
+_REFRESH_LOCK_STALE_SECONDS = 120.0
+_REFRESH_LOCK_POLL_SECONDS = 0.15
+
+
+def _refresh_lock_path(tokens_path: Path) -> Path:
+    """Lock file guarding refreshes of ``tokens_path``."""
+    return tokens_path.with_suffix(".refresh.lock")
+
+
+def _break_lock_if_stale(lock_path: Path) -> None:
+    """Delete a lock whose holder died before releasing it."""
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return
+    if age > _REFRESH_LOCK_STALE_SECONDS:
+        logger.warning(
+            "MCP OAuth: breaking stale refresh lock %s (%.0fs old)",
+            lock_path, age,
+        )
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+
+def acquire_refresh_lock(
+    lock_path: Path,
+    timeout: float = _REFRESH_LOCK_TIMEOUT_SECONDS,
+) -> bool:
+    """Take the cross-process refresh lock, waiting up to ``timeout``.
+
+    Returns True if we hold it. Returns False on timeout — the caller proceeds
+    unserialized rather than failing the refresh outright, because a missed
+    refresh is a guaranteed outage while a rare unserialized one is only a
+    risk. Blocking is fine here: the wait is short, and the alternative
+    (thread offload) buys nothing when the lock is almost never contended.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            _break_lock_if_stale(lock_path)
+        except OSError as exc:
+            if exc.errno != errno.EEXIST:
+                logger.debug("MCP OAuth: refresh lock unavailable (%s)", exc)
+                return False
+            _break_lock_if_stale(lock_path)
+        else:
+            try:
+                os.write(fd, str(os.getpid()).encode())
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+            return True
+
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "MCP OAuth: timed out after %.0fs waiting for refresh lock %s; "
+                "refreshing unserialized",
+                timeout, lock_path,
+            )
+            return False
+        time.sleep(_REFRESH_LOCK_POLL_SECONDS)
+
+
+def release_refresh_lock(lock_path: Path) -> None:
+    """Release the refresh lock. Safe to call when not held."""
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
 
 try:
     from mcp.client.auth.oauth2 import OAuthClientProvider as _SDKOAuthClientProvider

@@ -106,6 +106,49 @@ def _safe_filename(name: str) -> str:
     return re.sub(r"[^\w\-]", "_", name).strip("_")[:128] or "default"
 
 
+def _browser_open_throttle_seconds() -> int:
+    """How long one authorization host is barred from reopening a browser tab."""
+    raw = os.getenv("HERMES_MCP_OAUTH_BROWSER_THROTTLE_SECONDS", "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 600
+    return max(value, 0)
+
+
+def _should_open_browser_now(authorization_url: str) -> bool:
+    """Allow at most one authorization tab per host per throttle window.
+
+    A revoked grant does not fail once; it fails on every retry, and each retry
+    reaches this handler. On 2026-08-22 a revoked Linear grant reopened the
+    authorization page often enough to bury the browser in tabs, which is both
+    useless — the first tab was already waiting — and loud enough to obscure
+    what had actually broken.
+
+    The stamp lives on disk beside the tokens so the window holds across the
+    several Hermes processes that share one grant, not just within one of them.
+    Keyed by authorization host, which is available here without threading a
+    server name through every caller. Set the throttle to 0 to disable.
+    """
+    window = _browser_open_throttle_seconds()
+    if window <= 0:
+        return True
+    try:
+        host = urlparse(authorization_url).netloc or "unknown"
+        stamp = _get_token_dir() / f"{_safe_filename(host)}.browser-open"
+        now = time.time()
+        try:
+            if now - stamp.stat().st_mtime < window:
+                return False
+        except OSError:
+            pass  # No stamp yet, or unreadable — treat as "allowed".
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(str(int(now)), encoding="utf-8")
+        return True
+    except Exception:  # pragma: no cover — never block auth on bookkeeping
+        return True
+
+
 # Callback-port reservation: bound-but-not-listening sockets keyed by port, held from selection
 # until the waiter adopts them (closes the select→bind TOCTOU window). Bounded so reconnect loops cannot leak fds.
 # Holding the socket from port-selection time until _wait_for_callback adopts it closes the TOCTOU window
@@ -550,7 +593,14 @@ def _announce_authorization_url(authorization_url: str, port: int, redirect_uri:
             print(_SSH_HINT_PROXY.format(redirect_uri=redirect_uri), file=sys.stderr)
         elif port:
             print(_SSH_HINT_LOOPBACK.format(port=port), file=sys.stderr)
-    if not _can_open_browser():
+    if not _should_open_browser_now(authorization_url):
+        # A revoked grant fails on every retry, and each retry reaches here. Without
+        # this the browser fills with identical authorization tabs (2026-08-22, Linear).
+        note = (
+            "Authorization page already opened recently — finish it in the tab "
+            "that is already waiting, or open the URL above."
+        )
+    elif not _can_open_browser():
         note = "Headless environment detected — open the URL manually."
     else:
         opened = False

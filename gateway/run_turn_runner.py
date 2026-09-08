@@ -1677,6 +1677,13 @@ class TurnRunner:
             "tools": ctx.tools_holder[0] or [],
             "history_offset": history_offset, "compacted_in_place": compacted_in_place, "session_id": effective_session_id,
             **usage,
+            # Preserve the finalizer's effective runtime metadata for delivery consumers.
+            # Reconstructing it from config would misreport fallback turns.
+            **{key: result[key] for key in (
+                "provider", "reasoning_effort", "estimated_cost_usd",
+                "threshold_tokens", "local_threshold_tokens", "primary_model",
+                "primary_provider", "fallback_active", "rate_limited",
+            ) if key in result},
         }
         if not final_response:
             final_response = _normalize_empty_agent_response(result, final_response or "", history_len=len(agent_history))
